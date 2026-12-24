@@ -3,6 +3,6 @@ __pycache__/
 *.py[cod]
 data/
 config.json
-functions/
+functions/*
 
 !functions/write_function.py
