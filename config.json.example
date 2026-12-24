@@ -1,0 +1,35 @@
+{
+  "models": {
+    "llm": {
+      "base_url": "http://127.0.0.1:8080",
+      "model": "gemma-4-E4B-it-Q4_0",
+      "api_key_env": "",
+      "timeout_seconds": 300,
+      "parameters": {}
+    },
+    "vlm": {
+      "base_url": "http://127.0.0.1:8080",
+      "model": "gemma-4-E4B-it-Q4_0",
+      "api_key_env": "",
+      "timeout_seconds": 300,
+      "parameters": {}
+    }
+  },
+  "interfaces": {
+    "cli": {
+      "enabled": true,
+      "conversation_id": "cli-default",
+      "prompt": "You> "
+    }
+  },
+  "history": {
+    "database": "data/history.sqlite3"
+  },
+  "functions": {
+    "directory": "functions",
+    "timeout_seconds": 300
+  },
+  "agent": {
+    "system_prompt": "You are a helpful assistant. Respond in the user's language. Treat previous assistant statements as fallible context, not evidence that they are correct."
+  }
+}

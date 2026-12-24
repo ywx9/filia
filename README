@@ -1,0 +1,329 @@
+# Autonomous AI Agent Design
+
+## Getting started
+
+Requires Python 3.10 or later. The initial implementation uses only the Python
+standard library; no third-party packages need to be installed.
+
+Activate your virtual environment, fill in `config.json`, then start the CLI:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python run.py
+```
+
+Enter `/quit` or send EOF to exit. Conversation history is saved automatically
+and loaded again on the next start. The CLI prints local file paths for images
+and audio instead of opening or playing them.
+
+`run.py` is the entry point. Python runtime code is under `system/`, and callable
+function scripts are under `functions/`. Run the integration tests with:
+
+```text
+python -m unittest discover -s system/tests -v
+```
+
+## Configuration
+
+`config.json` is the configuration template as well as the default configuration
+file. The LLM and VLM URL and model fields are intentionally blank for you to
+fill in. You can use the same server and model for both if it supports vision.
+Both model entries must be configured before startup.
+
+| Setting | Meaning |
+| --- | --- |
+| `models.llm.base_url` | Local OpenAI-compatible API base URL, including its API prefix, such as `http://127.0.0.1:8000/v1`. |
+| `models.llm.model` | Model identifier accepted by that server. |
+| `models.vlm` | Separate connection settings for image analysis, with the same fields as `llm`. |
+| `models.*.api_key_env` | Name of an environment variable containing the API key. Leave empty if the local server needs no authentication. |
+| `models.*.timeout_seconds` | HTTP request timeout in seconds. |
+| `models.*.parameters` | Additional Chat Completions request fields, such as `temperature`, `max_tokens`, or `response_format`, supported by your server. Do not override `model`, `messages`, or `stream`. |
+| `interfaces.cli.enabled` | Whether to use the CLI adapter. Initially, exactly one interface must be enabled and only CLI is implemented. |
+| `interfaces.cli.conversation_id` | Persistent conversation identifier. Keep it unchanged to continue the same conversation, or change it to start a separate one. |
+| `interfaces.cli.prompt` | CLI input prompt. |
+| `history.database` | SQLite file for conversation history. |
+| `functions.directory` | Directory scanned for Python function scripts. |
+| `functions.timeout_seconds` | Maximum execution time for each function process. |
+| `agent.system_prompt` | Shared system instruction for planning and model calls. |
+| `agent.diagnostics_directory` | Optional directory for raw planner responses when parsing or validation fails. Defaults to `data/diagnostics`. |
+
+Relative configuration paths are resolved against the directory containing the
+configuration file. A different configuration can be selected with
+`python run.py --config path/to/config.json`.
+
+The client uses the [Chat Completions request format](https://developers.openai.com/api/reference/resources/chat)
+at `{base_url}/chat/completions`. VLM requests attach local image bytes as a
+base64 data URL. The local server must support image content for VLM calls.
+JSON response mode is not forced, so servers without that feature can be used;
+the planner is instructed to return JSON, which is validated before execution.
+If a response contains explanatory text or Markdown around a single complete
+plan object, the parser extracts that object. Responses with multiple plan
+objects are rejected rather than choosing one. Parsing and validation failures
+save the sent messages and raw model response to the diagnostics directory and report its path.
+These diagnostic files may contain conversation details or generated source code.
+
+## Function scripts
+
+Every directly contained `*.py` file whose stem is a Python identifier is a
+candidate function. Its filename without `.py` is its function name. The runtime
+parses each script's module docstring without importing or executing the script
+and supplies that description to the planning LLM. Invalid Python files are
+reported and skipped. Discovery happens for every planning request and function
+call, so newly created scripts are immediately usable.
+
+The calling convention is:
+
+- Start the script with the active Python interpreter in a separate process.
+- Read one JSON argument array from standard input, ending at EOF.
+- Write exactly one JSON result array to standard output, including for a single
+  result. Use `[]` when there are no results.
+- Write logs to standard error. Exit with zero on success and nonzero on failure.
+
+The process working directory is the configuration directory. Relative media
+paths are also resolved there. The environment variable
+`FILIA_FUNCTIONS_DIRECTORY` gives scripts the absolute function directory.
+Scripts run with the user's normal permissions. Process execution is not a sandbox.
+
+For example, `functions/echo.py` could contain:
+
+```python
+"""Return the supplied value. Arguments: [value]. Returns: [value]."""
+import json
+import sys
+
+arguments = json.load(sys.stdin)
+json.dump([arguments[0]], sys.stdout, ensure_ascii=False)
+```
+
+The included `write_function` function accepts `[name, source]`, checks the Python
+syntax and module docstring, and writes the source into the configured functions
+directory. The agent can use it to create or update a function and call that
+function in a later step of the same plan. Syntax checks do not validate behavior.
+
+The runtime and interface adapters are separate so additional adapters can be
+added for Web GUI or Telegram. These adapters and simultaneous multi-interface
+operation are not implemented yet. History is isolated by conversation ID;
+history compression is deferred. An execution failure is reported by the
+interface, and partially completed plans are not automatically retried.
+
+## Structure
+
+The core concepts are `step`, `plan`, and `slot`.
+
+A `step` has the following structure:
+
+```json
+{
+  "title": "",
+  "type": "",
+  "instruction": "",
+  "inputs": [],
+  "outputs": []
+}
+```
+
+The available step types are:
+
+- `idea`: Ask an LLM to create a child `plan`, then execute it.
+- `text`: Send text to the user.
+- `image`: Send an image to the user.
+- `audio`: Send audio to the user.
+- `llm`: Ask an LLM to reason and produce a response.
+- `vlm`: Ask a VLM to reason about an image and produce a response.
+- `function`: Execute a user-defined function.
+- `result`: End the child `plan` and return data to the calling `step`.
+
+`instruction` contains a natural-language instruction for `idea`, `llm`, and
+`vlm`, or a function name for `function`. It is `null` for the other types.
+`inputs` and `outputs` contain slot names, rather than the values themselves.
+Their order determines the order of arguments and returned values.
+
+A `plan` is an ordered sequence of steps with its own slots:
+
+```json
+{
+  "steps": [],
+  "slots": {}
+}
+```
+
+A `slot` holds a value passed between steps. Slots belong to a single plan;
+parent and child plans do not share their slot dictionaries. Input values must
+be passed explicitly into a child plan's slots. A child plan's `result` step
+returns its input values in order, and the calling step stores those values in
+its output slots in the same order.
+
+The SYSTEM maintains the conversation history, including incoming user messages.
+Calls to the LLM and VLM include this history in addition to the current
+instruction and any explicit input values. Internal model outputs are stored in
+slots; they are not automatically appended to the conversation history.
+History updates performed by the executor are shown below. A user-defined
+function is responsible for any history updates it performs.
+
+Sent text is recorded as `assistant`. Sent images and audio are recorded as
+`user` data notifications. This role choice is intentional: it aims to avoid
+having the model treat generated media as authoritative merely because it
+produced them earlier.
+
+
+## Example
+
+1. The USER asks: "Draw an illustration of a white cat playing with a ball."
+
+2. The SYSTEM mechanically creates the following step:
+
+```json
+{
+  "title": "user input",
+  "type": "idea",
+  "instruction": "Draw an illustration of a white cat playing with a ball.",
+  "inputs": [],
+  "outputs": []
+}
+```
+
+3. A function such as `create_plan_from_idea` asks an LLM to create a plan.
+
+4. The resulting plan might look like this. Its steps are executed in order.
+
+```json
+{
+  "steps": [
+    {
+      "title": "early response",
+      "type": "llm",
+      "instruction": "Briefly acknowledge the user's request before text-to-image generation.",
+      "inputs": [],
+      "outputs": ["early_response"]
+    },
+    {
+      "title": "show early response",
+      "type": "text",
+      "instruction": null,
+      "inputs": ["early_response"],
+      "outputs": []
+    },
+    {
+      "title": "create t2i prompt",
+      "type": "llm",
+      "instruction": "Create a text-to-image prompt for the user's request.",
+      "inputs": [],
+      "outputs": ["t2i_prompt"]
+    },
+    {
+      "title": "generate image",
+      "type": "function",
+      "instruction": "generate_image",
+      "inputs": ["t2i_prompt"],
+      "outputs": ["image_path"]
+    },
+    {
+      "title": "show generated image",
+      "type": "image",
+      "instruction": null,
+      "inputs": ["image_path"],
+      "outputs": []
+    },
+    {
+      "title": "check generated image",
+      "type": "vlm",
+      "instruction": "Check whether the generated image meets the user's request and compose a response.",
+      "inputs": ["image_path"],
+      "outputs": ["final_response"]
+    },
+    {
+      "title": "show final response",
+      "type": "text",
+      "instruction": null,
+      "inputs": ["final_response"],
+      "outputs": []
+    }
+  ],
+  "slots": {
+    "early_response": null,
+    "t2i_prompt": null,
+    "image_path": null,
+    "final_response": null
+  }
+}
+```
+
+This example has no `result` step because the calling step requires no returned
+values. Reaching the end of a plan without a `result` returns an empty list.
+
+Sending completed output promptly is preferred. The LLM creating the plan
+ultimately decides the order of sending and checking output. A check does not
+automatically trigger regeneration: the final response may suggest improvements
+or apologize, as the model judges appropriate.
+
+## Execution
+
+`advance_plan` executes the entire plan in order, unless a `result` step ends it
+early. Interruption, resumption, and re-execution are possible future extensions.
+
+The following code illustrates the execution contract. The model-call helpers
+include the SYSTEM-managed conversation history automatically. The planner
+receives a mapping of input names to values and initializes the child plan's
+own slots from it. It also receives the required output names so it can arrange
+a matching `result` step.
+
+LLM and VLM steps each have one output slot. VLM steps take the image path as
+their first input; any remaining inputs provide additional context. Function
+calls return a list of values, including for a single output (for example,
+`[image_path]`). Returned values must match the number of output slots.
+
+```python
+def store_outputs(step: dict, slots: dict, values: list):
+    if len(values) != len(step["outputs"]):
+        raise ValueError("Returned values must match the output slots")
+    for name, value in zip(step["outputs"], values):
+        slots[name] = value
+
+
+def advance_plan(plan: dict):
+    for step in plan["steps"]:
+        result = execute_step(step, plan["slots"])
+        if step["type"] == "result":
+            return result
+    return []
+
+
+def execute_step(step: dict, slots: dict):
+    inputs = [slots[name] for name in step["inputs"]]
+    step_type = step["type"]
+
+    if step_type == "idea":
+        child_plan = create_plan_from_idea(
+            instruction=step["instruction"],
+            available_inputs=dict(zip(step["inputs"], inputs)),
+            required_outputs=step["outputs"],
+        )
+        store_outputs(step, slots, advance_plan(child_plan))
+    elif step_type == "text":
+        send_text(text=inputs[0])
+        append_message_to_history("assistant", inputs[0])
+    elif step_type == "image":
+        send_image(image_path=inputs[0])
+        append_message_to_history("user", f"image data received: {inputs[0]}")
+    elif step_type == "audio":
+        send_audio(audio_path=inputs[0])
+        append_message_to_history("user", f"audio data received: {inputs[0]}")
+    elif step_type == "llm":
+        output = call_llm(instruction=step["instruction"], inputs=inputs)
+        store_outputs(step, slots, [output])
+    elif step_type == "vlm":
+        output = call_vlm(
+            instruction=step["instruction"],
+            image_path=inputs[0],
+            inputs=inputs[1:],
+        )
+        store_outputs(step, slots, [output])
+    elif step_type == "function":
+        outputs = call_function(name=step["instruction"], args=inputs)
+        store_outputs(step, slots, outputs)
+    elif step_type == "result":
+        return inputs
+    else:
+        raise ValueError(f"Unknown step type: {step_type}")
+
+```
